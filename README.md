@@ -39,7 +39,7 @@ IT admins can turn off update checks by setting the `DisableUpdateCheck` DWORD t
 - **Agenda view**: an upcoming list grouped by day.
 - **Show or hide all-day events** from the **...** menu. They're shown by default; hiding them also removes them from search and the week strip's busy-day dots.
 - **Show other calendars** from **...** > **Calendars…**, such as a personal Gmail calendar shared with or subscribed to in your Microsoft 365 mailbox, family calendars, or colleagues' calendars. Each extra calendar uses its Outlook color, and the event's tooltip names its calendar. Only your main calendar is shown until you pick others; your choice is remembered.
-- **Week strip** with dots on busy days, a month picker, and Today, plus keyboard navigation (arrow keys, `t` for today, `Esc`). The **...** menu can start weeks on Monday and show ISO week numbers; the default is Sunday without numbers, and switching back to Sunday turns the numbers off.
+- **Week strip** with dots on busy days, a month picker, and Today, plus keyboard navigation (arrow keys, `t` for today, `Esc`). The **...** menu can start weeks on Monday and show ISO week numbers; the default is Sunday without numbers, and switching back to Sunday turns the numbers off. Turn off **Show weekends** to see only Monday to Friday; the arrow keys then skip the weekend.
 - **Join** buttons for Teams, Zoom, Webex, Google Meet, and other online-meeting links.
 - **Freshness before Join.** Calendar refreshes after wake and every five minutes. Saved events remain visible during a refresh or network failure, but Join and Copy meeting link stay disabled until verified. A failed refresh shows an explicit warning and **Try again**.
 - **Search** across subject, location, organizer, and body preview.
