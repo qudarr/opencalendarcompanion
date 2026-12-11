@@ -40,11 +40,15 @@ if (host) {
       refresh(true);
       state.lastTick = Date.now();
     } else if (m.type === "dock") {
-      state.dock = { side: m.side || "", autoHide: m.autoHide === true };
+      const wasTop = state.dock.side === "top", wasMini = state.mini;
+      state.dock = { side: m.side || "", autoHide: m.autoHide === true, compact: m.compact === true };
+      document.body?.classList.toggle("dock-top", state.dock.side === "top");
+      updateMini();
       $("dock").setAttribute("aria-pressed", String(!!state.dock.side));
       const label = state.dock.side ? "Undock" : "Dock as sidebar";
       $("dock").title = label;
       $("dock").setAttribute("aria-label", label);
+      if (wasTop !== (state.dock.side === "top") || wasMini !== state.mini) render(true);
     } else if (m.type === "theme") {
       state.theme = m.theme;
       document.documentElement.dataset.theme = m.theme;
@@ -134,6 +138,7 @@ const ICONS = {
   recur: "M14.6 4.9A6.5 6.5 0 0 0 3.6 8.4a.5.5 0 1 0 .98.2A5.5 5.5 0 0 1 13.9 5.6H12a.5.5 0 0 0 0 1h3a.5.5 0 0 0 .5-.5v-3a.5.5 0 0 0-1 0v1.8Zm-9.2 10.2a6.5 6.5 0 0 0 11-3.5.5.5 0 1 0-.98-.2 5.5 5.5 0 0 1-9.32 3H8a.5.5 0 0 0 0-1H5a.5.5 0 0 0-.5.5v3a.5.5 0 0 0 1 0v-1.8Z",
   chevL: "M12.35 15.85a.5.5 0 0 1-.7 0L6.15 10.35a.5.5 0 0 1 0-.7l5.5-5.5a.5.5 0 0 1 .7.7L7.21 10l5.14 5.15a.5.5 0 0 1 0 .7Z",
   chevR: "M7.65 4.15a.5.5 0 0 1 .7 0l5.5 5.5a.5.5 0 0 1 0 .7l-5.5 5.5a.5.5 0 0 1-.7-.7L12.79 10 7.65 4.85a.5.5 0 0 1 0-.7Z",
+  lock: "M10 2a3 3 0 0 0-3 3v2H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-1V5a3 3 0 0 0-3-3Zm2 5H8V5a2 2 0 1 1 4 0v2Z",
 };
 function icon(name, cls) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -161,6 +166,8 @@ const state = {
   keepOpen: localStorage.getItem("keepOpen") === "true",
   theme: "system",
   showAllDay: localStorage.getItem("showAllDay") !== "false",
+  showFocusTime: localStorage.getItem("showFocusTime") !== "false",
+  showWeekends: localStorage.getItem("showWeekends") !== "false",
   range: null,          // { start, end } currently loaded
   events: [],
   categories: {},
@@ -174,7 +181,8 @@ const state = {
   query: "",
   search: null,         // { events, loadedAt }
   lastShown: Date.now(),
-  dock: { side: "", autoHide: false }, // sidebar mode, set by the host
+  dock: { side: "", autoHide: false, compact: false }, // sidebar mode, set by the host
+  mini: false, // the compact one-row top bar is showing (not peeking open)
 };
 
 function parseEvent(e) {
@@ -277,7 +285,26 @@ function toggleWeekNumbers() {
   if (!$("monthPicker").hidden) renderPicker();
 }
 
-function isEventVisible(ev) { return state.showAllDay || !ev.isAllDay; }
+const isWeekend = (d) => d.getDay() === 0 || d.getDay() === 6;
+// Moves by whole days, skipping Saturday and Sunday while weekends are hidden.
+function stepDay(d, dir) {
+  let n = addDays(d, dir);
+  while (!state.showWeekends && isWeekend(n)) n = addDays(n, dir);
+  return n;
+}
+
+function toggleWeekends() {
+  state.showWeekends = !state.showWeekends;
+  localStorage.setItem("showWeekends", String(state.showWeekends));
+  renderWeek();
+}
+
+// Viva Insights books focus, break, catch-up and learning time on your own calendar. Their subjects are
+// localized, but the body starts with the (untranslated) product name, so match on that instead.
+function isInsightsBlock(ev) {
+  return !!ev.isOrganizer && !ev.joinUrl && /\bViva Insights\b/.test(String(ev.preview || "").slice(0, 120));
+}
+function isEventVisible(ev) { return (state.showAllDay || !ev.isAllDay) && (state.showFocusTime || !isInsightsBlock(ev)); }
 
 function eventsOn(day, list = state.events) {
   const s = startOfDay(day), e = addDays(s, 1);
@@ -306,7 +333,7 @@ function render(scroll) {
   renderHeader();
   renderWeek();
   if (state.query) renderSearch();
-  else if (state.view === "agenda") renderAgenda(scroll);
+  else if (state.view === "agenda" && !state.mini) renderAgenda(scroll);
   else renderDay(scroll);
   renderUpNext();
 }
@@ -328,6 +355,7 @@ function renderWeek() {
   const days = [];
   for (let i = 0; i < 7; i++) {
     const d = addDays(start, i);
+    if (!state.showWeekends && isWeekend(d)) continue;
     const cls = ["day", sameDay(d, today) && "today", sameDay(d, state.selected) && "selected",
       eventsOn(d).some((e) => !e.isCancelled) && "busy"].filter(Boolean).join(" ");
     days.push(h("button", { class: cls, onclick: () => select(d), "aria-label": fmtAgendaDay.format(d), "aria-current": sameDay(d, today) ? "date" : null },
@@ -335,6 +363,7 @@ function renderWeek() {
       h("span", { class: "num", "data-month": fmtMonthShort.format(d) }, String(d.getDate())),
       h("span", { class: "dot" })));
   }
+  $("days").style.gridTemplateColumns = `repeat(${days.length}, 1fr)`;
   $("days").replaceChildren(...days);
 }
 
@@ -355,12 +384,24 @@ function details(ev) {
   return [ev.location, ev.isOrganizer ? null : ev.organizer].filter(Boolean);
 }
 
+// Outlook sensitivity: Normal, Personal, Private, or Confidential.
+function isSensitive(ev) { return !!ev.sensitivity && ev.sensitivity !== "Normal"; }
+
+function sensitivityIcon(ev) {
+  if (!isSensitive(ev)) return null;
+  const svg = icon("lock", "sensitivity");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", ev.sensitivity);
+  return svg;
+}
+
 function eventTooltip(ev) {
   const end = ev.isAllDay ? addDays(ev.e, -1) : ev.e;
   const format = (date) => `${ev.isAllDay ? "All day" : fmtTime.format(date)}, ${fmtAgendaDay.format(date)}`;
   const organizer = ev.organizer || (ev.isOrganizer ? "You" : null);
   return [ev.subject, `Starts: ${format(ev.s)}`, `Ends: ${format(end)}`,
     ev.location && `Location: ${ev.location}`, organizer && `Organizer: ${organizer}`,
+    ev.sensitivity && ev.sensitivity !== "Normal" && `Sensitivity: ${ev.sensitivity}`,
     calendarOf(ev) && `Calendar: ${calendarOf(ev).name}`].filter(Boolean).join("\n");
 }
 
@@ -374,7 +415,12 @@ function renderDay(scroll) {
     attachTooltip(h("div", { class: ["event", "compact", ...statusClasses(ev)].join(" "), style: colorVars(ev), tabindex: 0,
       onclick: () => openEvent(ev), oncontextmenu: (e) => eventMenu(e, ev),
       onkeydown: (e) => { if (e.key === "Enter") openEvent(ev); } },
-      h("span", { class: "line" }, h("span", { class: "t" }, ev.subject))), ev)));
+      h("span", { class: "line" }, h("span", { class: "t" }, sensitivityIcon(ev), ev.subject))), ev)));
+
+  const dayStart = startOfDay(day).getTime(), dayEnd = addDays(startOfDay(day), 1).getTime();
+  // Wall-clock minutes, so the 24 fixed hour rows stay correct on DST transition days.
+  const wallMin = (d) => d <= dayStart ? 0 : d >= dayEnd ? 1440 : d.getHours() * 60 + d.getMinutes();
+  if (state.dock.side === "top") { renderTimeline(day, timed, wallMin, scroll); return; }
 
   const grid = h("div", { class: "grid" });
   for (let hr = 0; hr < 24; hr++) {
@@ -382,9 +428,6 @@ function renderDay(scroll) {
       hr ? h("span", { class: "hour-label" }, fmtHour.format(new Date(2000, 0, 1, hr))) : null));
   }
 
-  const dayStart = startOfDay(day).getTime(), dayEnd = addDays(startOfDay(day), 1).getTime();
-  // Wall-clock minutes, so the 24 fixed hour rows stay correct on DST transition days.
-  const wallMin = (d) => d <= dayStart ? 0 : d >= dayEnd ? 1440 : d.getHours() * 60 + d.getMinutes();
   const minMinutes = 22 / hourPx * 60;
   const items = timed.map((ev) => {
     const s = wallMin(ev.s), e = wallMin(ev.e);
@@ -402,11 +445,11 @@ function renderDay(scroll) {
     if (height < 40) {
       cls.push("compact");
       if (height < 26) cls.push("tiny");
-      body = [h("span", { class: "line first" }, h("span", { class: "t" }, ev.subject), extra.length ? " " + extra.join(" ") : "")];
+      body = [h("span", { class: "line first" }, h("span", { class: "t" }, sensitivityIcon(ev), ev.subject), extra.length ? " " + extra.join(" ") : "")];
     } else if (height < 60) {
-      body = [h("span", { class: "line t first" }, ev.subject), extra.length ? h("span", { class: "line sub" }, extra.join(" ")) : null];
+      body = [h("span", { class: "line t first" }, sensitivityIcon(ev), ev.subject), extra.length ? h("span", { class: "line sub" }, extra.join(" ")) : null];
     } else {
-      body = [h("span", { class: (height >= 90 ? "wrap" : "line") + " t first" }, ev.subject),
+      body = [h("span", { class: (height >= 90 ? "wrap" : "line") + " t first" }, sensitivityIcon(ev), ev.subject),
         ...extra.map((x) => h("span", { class: "line sub" }, x))];
     }
     if (ev.joinUrl && height >= 18) {
@@ -417,7 +460,7 @@ function renderDay(scroll) {
     }
     if (ev.isRecurring && height >= 56 && pxWidth > 80) body.push(icon("recur", "recur"));
     grid.append(attachTooltip(h("div", {
-      class: cls.join(" "), tabindex: 0, role: "button", "aria-label": `${ev.subject}, ${fmtTime.format(ev.s)} to ${fmtTime.format(ev.e)}`,
+      class: cls.join(" "), tabindex: 0, role: "button", "aria-label": `${ev.subject}, ${fmtTime.format(ev.s)} to ${fmtTime.format(ev.e)}${isSensitive(ev) ? `, ${ev.sensitivity}` : ""}`,
       style: { ...colorVars(ev), top: top + "px", height: height + "px",
         left: `calc(${it.col / it.cols * 100}% + 1px)`, width: `calc(${it.span / it.cols * 100}% - 3px)` },
       onclick: () => openEvent(ev), oncontextmenu: (e) => eventMenu(e, ev),
@@ -434,20 +477,88 @@ function renderDay(scroll) {
   const prevScroll = scroller.scrollTop;
   scroller.replaceChildren(grid);
   if (scroll) {
-    const first = items.length ? items[0].s / 60 : 8;
-    const demoHour = demo && new URLSearchParams(location.search).get("hour");
-    let target = Math.min(first, 8);
-    if (sameDay(now, day)) {
-      // Keep "now" near the top, but never open on an empty evening: show the last meetings instead.
-      const nowH = now.getHours() + now.getMinutes() / 60 - 1;
-      const lastStart = items.length ? Math.max(...items.map((it) => it.s)) / 60 - 0.5 : nowH;
-      target = Math.min(nowH, Math.max(lastStart, first - 0.25));
-    }
-    if (demoHour) target = +demoHour;
-    scroller.scrollTop = Math.max(0, target) * hourPx;
+    scroller.scrollTop = Math.max(0, initialHour(items, day)) * hourPx;
   } else {
     scroller.scrollTop = prevScroll;
   }
+}
+
+// The hour to scroll to when a day opens.
+function initialHour(items, day) {
+  const now = new Date();
+  const first = items.length ? items[0].s / 60 : 8;
+  const demoHour = demo && new URLSearchParams(location.search).get("hour");
+  let target = Math.min(first, 8);
+  if (sameDay(now, day)) {
+    // Keep "now" near the start, but never open on an empty evening: show the last meetings instead.
+    const nowH = now.getHours() + now.getMinutes() / 60 - 1;
+    const lastStart = items.length ? Math.max(...items.map((it) => it.s)) / 60 - 0.5 : nowH;
+    target = Math.min(nowH, Math.max(lastStart, first - 0.25));
+  }
+  return demoHour ? +demoHour : target;
+}
+
+// Day view docked to the top of the screen: hours run left to right and overlapping events stack in lanes.
+function renderTimeline(day, timed, wallMin, scroll) {
+  const hourPx = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--hour-w")) || 120;
+  const scroller = $("scroller");
+  const grid = h("div", { class: "grid timeline" });
+  for (let hr = 0; hr < 24; hr++) {
+    grid.append(h("div", { class: "hour", style: { left: hr * hourPx + "px" } },
+      h("span", { class: "hour-label" }, fmtHour.format(new Date(2000, 0, 1, hr)))));
+  }
+  const lanes = h("div", { class: "lanes" });
+  grid.append(lanes);
+
+  const minMinutes = 36 / hourPx * 60;
+  const items = timed.map((ev) => {
+    const s = wallMin(ev.s), e = wallMin(ev.e);
+    return { ev, s, e: Math.max(e, s + minMinutes) };
+  }).sort((a, b) => a.s - b.s || b.e - a.e);
+  layoutColumns(items);
+
+  const laneArea = Math.max(24, (scroller.clientHeight || 160) - (state.mini ? 16 : 30));
+  for (const it of items) {
+    const ev = it.ev, extra = details(ev);
+    const height = laneArea * it.span / it.cols - 2;
+    const width = Math.max(20, (it.e - it.s) / 60 * hourPx - 2);
+    const cls = ["event", ...statusClasses(ev)];
+    let body;
+    if (height < 40) {
+      cls.push("compact");
+      if (height < 26) cls.push("tiny");
+      if (height < 14) cls.push("sliver");
+      body = [h("span", { class: "line first" }, h("span", { class: "t" }, ev.subject), extra.length ? " " + extra.join(" ") : "")];
+    } else {
+      body = [h("span", { class: (height >= 70 ? "wrap" : "line") + " t first" }, ev.subject),
+        extra.length ? h("span", { class: "line sub" }, extra.join(" · ")) : null];
+    }
+    if (ev.joinUrl && height >= 18 && width >= 60) {
+      const iconOnly = width < 200;
+      cls.push("has-join");
+      if (iconOnly) body[0].classList.add("icon-pad");
+      body.push(joinButton(ev, iconOnly));
+    }
+    if (ev.isRecurring && height >= 56 && width > 80) body.push(icon("recur", "recur"));
+    const el = h("div", {
+      class: cls.join(" "), tabindex: 0, role: "button", "aria-label": `${ev.subject}, ${fmtTime.format(ev.s)} to ${fmtTime.format(ev.e)}`,
+      style: { ...colorVars(ev), left: it.s / 60 * hourPx + 1 + "px", width: width + "px",
+        top: `calc(${it.col / it.cols * 100}% + 1px)`, height: `calc(${it.span / it.cols * 100}% - 2px)` },
+      onclick: () => openEvent(ev), oncontextmenu: (e) => eventMenu(e, ev),
+      onkeydown: (e) => { if (e.key === "Enter") openEvent(ev); },
+    }, body);
+    // The compact bar is too short for the custom tooltip; a native one can draw below the window.
+    if (state.mini) el.title = [ev.subject, `${fmtTime.format(ev.s)} – ${fmtTime.format(ev.e)}`, ...extra].join("\n");
+    else attachTooltip(el, ev);
+    lanes.append(el);
+  }
+
+  const now = new Date();
+  if (sameDay(now, day)) grid.append(h("div", { class: "now-line", style: { left: wallMin(now) / 60 * hourPx + "px" } }));
+
+  const prevScroll = scroller.scrollLeft;
+  scroller.replaceChildren(grid);
+  scroller.scrollLeft = scroll ? Math.max(0, initialHour(items, day)) * hourPx : prevScroll;
 }
 
 // Packs overlapping events into columns; each event then widens to the right while there's room.
@@ -492,7 +603,7 @@ function agendaList(groups, emptyText) {
         onclick: () => openEvent(ev), oncontextmenu: (e) => eventMenu(e, ev), onkeydown: (e) => { if (e.key === "Enter") openEvent(ev); } },
         h("div", { class: "ag-time" }, time, ev.isAllDay ? null : h("div", { class: "sub" }, fmtTime.format(ev.e))),
         h("div", { class: "ag-bar" }),
-        h("div", { class: "ag-body" }, h("div", { class: "t" }, ev.subject),
+        h("div", { class: "ag-body" }, h("div", { class: "t" }, sensitivityIcon(ev), ev.subject),
           details(ev).length ? h("div", { class: "sub" }, details(ev).join(" · ")) : null),
         ev.joinUrl ? joinButton(ev) : null), ev));
     }
@@ -552,7 +663,7 @@ async function renderSearch() {
 function upcoming() {
   const now = new Date();
   return state.events
-    .filter((e) => !e.isAllDay && !e.isCancelled && e.response !== "Declined" && e.showAs !== "Free" && e.e > now && sameDay(e.s, now))
+    .filter((e) => isEventVisible(e) && !e.isAllDay && !e.isCancelled && e.response !== "Declined" && e.showAs !== "Free" && e.e > now && sameDay(e.s, now))
     .sort((a, b) => a.s - b.s)[0];
 }
 
@@ -732,6 +843,18 @@ function toggleAllDay() {
   render();
 }
 
+function toggleFocusTime() {
+  const show = !state.showFocusTime;
+  try {
+    localStorage.setItem("showFocusTime", String(show));
+    state.showFocusTime = show;
+  } catch (err) {
+    console.error(err);
+    toast("Couldn't save focus and break time visibility.");
+  }
+  render();
+}
+
 function toggleCalendar(id) {
   const next = new Set(state.extraCalendars);
   next.has(id) ? next.delete(id) : next.add(id);
@@ -762,6 +885,9 @@ function showMenu(x, y, items) {
     h("button", { role: "menuitem", ...it[2], disabled: !it[1],
       onclick: it[1] && (() => { hideMenu(); it[1](); }) }, it[0])));
   el.hidden = false;
+  el.scrollTop = 0;
+  el.style.left = "0px";
+  el.style.top = "0px";
   const r = el.getBoundingClientRect();
   el.style.left = Math.max(4, Math.min(x, innerWidth - r.width - 4)) + "px";
   el.style.top = Math.max(4, Math.min(y, innerHeight - r.height - 4)) + "px";
@@ -771,6 +897,7 @@ function hideMenu() { $("menu").hidden = true; }
 
 function eventMenu(e, ev) {
   e.preventDefault();
+  if (needsPeek()) { const { clientX, clientY } = e; peek(() => eventMenu({ preventDefault() {}, clientX, clientY }, ev)); return; }
   showMenu(e.clientX, e.clientY, [
     ev.joinUrl && ["Join", canJoin(ev) ? () => join(ev) : null],
     ev.joinUrl && ["Copy meeting link", canJoin(ev) ? () => {
@@ -788,12 +915,51 @@ $("prevWeek").onclick = () => select(addDays(state.selected, -7));
 $("nextWeek").onclick = () => select(addDays(state.selected, 7));
 $("newEvent").onclick = () => send({ type: "newEvent", opener: eventOpener() });
 const setDock = (side, autoHide = state.dock.autoHide) => send({ type: "dock", side, autoHide });
+
+// Compact top bar: one row while collapsed. Menus and the month picker need room, so the host briefly
+// "peeks" the bar open over other windows and it folds back when the mouse leaves.
+function updateMini() {
+  state.mini = state.dock.side === "top" && state.dock.compact && innerHeight < 100;
+  document.body?.classList.toggle("top-mini", state.mini);
+}
+let unpeekTimer;
+const needsPeek = () => state.mini && !state.peekFailed;
+function peek(then) {
+  clearTimeout(unpeekTimer);
+  state.peeking = true;
+  send({ type: "peek", on: true });
+  const started = Date.now();
+  const wait = () => {
+    if (!state.mini) then();
+    else if (Date.now() - started < 1000) setTimeout(wait, 30);
+    else {
+      // The bar couldn't expand (e.g. the host refused); open it anyway rather than silently doing nothing.
+      state.peekFailed = true;
+      try { then(); } finally { state.peekFailed = false; }
+    }
+  };
+  wait();
+}
+function unpeekSoon() {
+  if (!state.peeking) return;
+  clearTimeout(unpeekTimer);
+  unpeekTimer = setTimeout(() => {
+    state.peeking = false;
+    hideMenu();
+    hideTooltip();
+    if (!$("monthPicker").hidden) $("dateHeading").click();
+    send({ type: "peek", on: false });
+  }, 600);
+}
+document.documentElement.addEventListener("mouseleave", unpeekSoon);
+document.documentElement.addEventListener("mouseenter", () => clearTimeout(unpeekTimer));
 $("dock").onclick = () => setDock(state.dock.side ? "" : "right");
 // Drag the header (not its buttons) to move the window; moving an undocked popup turns on Keep open.
 $("top").addEventListener("mousedown", (e) => {
   if (e.button === 0 && !e.target.closest("button")) send({ type: "drag" });
 });
 $("dateHeading").onclick = () => {
+  if (needsPeek()) { peek(() => $("dateHeading").click()); return; }
   const el = $("monthPicker"), open = el.hidden;
   if (open) { pickerMonth = new Date(state.selected.getFullYear(), state.selected.getMonth(), 1); renderPicker(); }
   el.hidden = !open;
@@ -806,20 +972,25 @@ $("viewBtn").onclick = (e) => {
   showMenu(r.left, r.bottom + 4, [["Day", () => setView("day")], ["Agenda", () => setView("agenda")]]);
 };
 $("more").onclick = (e) => {
+  if (needsPeek()) { peek(() => $("more").click()); return; }
   if (!$("menu").hidden) { hideMenu(); return; }
   const r = e.currentTarget.getBoundingClientRect();
   showMenu(r.right - 220, r.bottom + 4, [
     ["Refresh", () => refresh(true)],
-    ["Open Outlook on the web", () => send({ type: "open", url: "https://outlook.office.com/calendar/" })],
+    ["Open Outlook Web", () => send({ type: "open", url: "https://outlook.office.com/calendar/" })],
     "-",
     ["Dock left", () => setDock("left"), { role: "menuitemradio", "aria-checked": String(state.dock.side === "left") }],
     ["Dock right", () => setDock("right"), { role: "menuitemradio", "aria-checked": String(state.dock.side === "right") }],
+    ["Dock top", () => setDock("top"), { role: "menuitemradio", "aria-checked": String(state.dock.side === "top") }],
+    state.dock.side === "top" && ["Compact top bar", () => send({ type: "dockCompact", on: !state.dock.compact }),
+      { role: "menuitemcheckbox", "aria-checked": String(state.dock.compact) }],
     ["Auto-hide", () => setDock(state.dock.side || "right", !state.dock.autoHide),
       { role: "menuitemcheckbox", "aria-checked": String(state.dock.autoHide) }],
     state.dock.side && ["Undock", () => setDock("")],
     "-",
     ["Keep open", toggleKeepOpen, { role: "menuitemcheckbox", "aria-checked": String(state.keepOpen) }],
     ["Show all-day events", toggleAllDay, { role: "menuitemcheckbox", "aria-checked": String(state.showAllDay) }],
+    ["Show focus and break time", toggleFocusTime, { role: "menuitemcheckbox", "aria-checked": String(state.showFocusTime) }],
     state.calendars.length > 1 && ["Calendars…", () => calendarsMenu(r.right - 220, r.bottom + 4)],
     ["Start week on Sunday", () => setWeekStartsMonday(false),
       { role: "menuitemradio", "aria-checked": String(!state.weekStartsMonday) }],
@@ -828,22 +999,30 @@ $("more").onclick = (e) => {
     [state.weekStartsMonday ? "Show ISO week numbers" : "ISO week numbers require Monday",
       state.weekStartsMonday ? toggleWeekNumbers : null,
       { role: "menuitemcheckbox", "aria-checked": String(state.showWeekNumbers) }],
+    ["Show weekends", toggleWeekends, { role: "menuitemcheckbox", "aria-checked": String(state.showWeekends) }],
     "-",
-    ["Open events in Outlook on the web", () => setOpener("web"),
+    ["Open in Outlook Web", () => setOpener("web"),
       { role: "menuitemradio", "aria-checked": String(eventOpener() === "web") }],
-    ["Open events in Outlook Classic", () => setOpener("classic"),
+    ["Open in Outlook Classic", () => setOpener("classic"),
       { role: "menuitemradio", "aria-checked": String(eventOpener() === "classic") }],
-    state.teamsAvailable && ["Open events in Teams", () => setOpener("teams"),
+    state.teamsAvailable && ["Open in Teams", () => setOpener("teams"),
       { role: "menuitemradio", "aria-checked": String(eventOpener() === "teams") }],
     "-",
     ...[["system", "Match Windows theme"], ["light", "Light theme"], ["dark", "Dark theme"], ["christmas", "Christmas theme"], ["pride", "Pride theme"]].map(([t, label]) =>
       [label, () => send({ type: "theme", theme: t }), { role: "menuitemradio", "aria-checked": String(state.theme === t) }]),
     "-",
-    ["About Open Calendar Companion", () => send({ type: "open", url: "https://github.com/shanselman/opencalendarcompanion" })],
+    ["Check for updates…", () => send({ type: "checkUpdates" })],
+    ["About…", () => send({ type: "open", url: "https://github.com/shanselman/opencalendarcompanion" })],
   ]);
 };
 
 let searchTimer;
+// The top-docked timeline scrolls sideways; let a normal mouse wheel do that.
+$("scroller").addEventListener("wheel", (e) => {
+  if (!e.currentTarget.querySelector(".timeline") || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+  e.preventDefault();
+  e.currentTarget.scrollLeft += e.deltaY;
+}, { passive: false });
 $("search").addEventListener("input", (e) => {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => { state.query = e.target.value.trim(); render(true); }, 150);
@@ -860,15 +1039,15 @@ document.addEventListener("keydown", (e) => {
     else if (!$("monthPicker").hidden) $("dateHeading").click();
     else if (state.query || (inInput && e.target.value)) { $("search").value = ""; state.query = ""; render(true); }
     else send({ type: "hide" });
-  } else if (!inInput && e.key === "ArrowLeft") select(addDays(state.selected, -1));
-  else if (!inInput && e.key === "ArrowRight") select(addDays(state.selected, 1));
+  } else if (!inInput && e.key === "ArrowLeft") select(stepDay(state.selected, -1));
+  else if (!inInput && e.key === "ArrowRight") select(stepDay(state.selected, 1));
   else if (!inInput && e.key.toLowerCase() === "t") $("today").click();
   else if (e.ctrlKey && e.key.toLowerCase() === "f") { e.preventDefault(); $("search").focus(); }
 });
 $("scroller").addEventListener("scroll", hideTooltip, { passive: true });
-addEventListener("blur", () => { hideTooltip(); hideMenu(); });
+addEventListener("blur", () => { hideTooltip(); hideMenu(); unpeekSoon(); });
 dark.addEventListener("change", () => render());
-addEventListener("resize", () => render());
+addEventListener("resize", () => { updateMini(); render(); });
 
 setInterval(() => {
   const now = Date.now(), delayed = now - state.lastTick >= 90000;
@@ -896,12 +1075,14 @@ function demoData(start) {
       ev(d, [9, 0], [10, 0], "Design review", { location: "https://example.zoom.us/j/123456789", organizer: "Avery Lee", joinUrl: "https://example.zoom.us/j/123456789", category: "Green", isRecurring: true }),
       ev(d, [10, 0], [10, 30], "Team standup", { location: "Microsoft Teams Meeting", organizer: "Chris Park", joinUrl: "https://teams.microsoft.com/l/meetup-join/demo", category: "Olive" }),
       ev(d, [10, 30], [11, 0], "drive", { organizer: "You", category: "Plum", isOrganizer: true }),
-      ev(d, [11, 0], [12, 0], "Lunch with a friend", { location: "Sunrise Bagels", category: "Green", isOrganizer: true }),
+      ev(d, [11, 0], [12, 0], "Lunch with a friend", { location: "Sunrise Bagels", category: "Green", isOrganizer: true, sensitivity: "Private" }),
       ev(d, [12, 0], [15, 30], "DRIVE", { category: "Plum", isOrganizer: true }),
       ev(d, [12, 30], [13, 0], "Sync with Morgan", { location: "Microsoft Teams Meeting", organizer: "Morgan Diaz", joinUrl: "https://teams.microsoft.com/l/meetup-join/demo2" }),
       ev(d, [12, 30], [13, 0], "Following up on the roadmap", { organizer: "Sam Rivera", category: "Red", showAs: "Tentative", response: "TentativelyAccepted" }),
       ev(d, [14, 0], [15, 0], "Quarterly planning: customer feedback and roadmap workshop", { organizer: "Jordan Kim", joinUrl: "https://teams.microsoft.com/l/meetup-join/demo3" }),
-      ev(d, [16, 0], [16, 45], "1:1", { location: "Microsoft Teams Meeting", organizer: "Taylor Morgan", joinUrl: "https://teams.microsoft.com/l/meetup-join/demo4", category: "Purple", isRecurring: true }));
+      ev(d, [16, 0], [16, 45], "1:1", { location: "Microsoft Teams Meeting", organizer: "Taylor Morgan", joinUrl: "https://teams.microsoft.com/l/meetup-join/demo4", category: "Purple", isRecurring: true }),
+      ev(d, [8, 0], [9, 0], "Focus time", { isOrganizer: true, preview: "Microsoft Viva Insights scheduled this event according to your plan and work week settings." }),
+      ev(d, [15, 30], [16, 0], "Take a break", { isOrganizer: true, showAs: "Free", preview: "Microsoft Viva Insights scheduled this event according to your plan and work week settings." }));
   }
   events.push({ ...ev(2, [0, 0], [0, 0], "Company holiday", { category: "Orange", showAs: "Free" }), start: at(2, 0, 0), end: at(3, 0, 0), isAllDay: true });
   if (state.extraCalendars.has("demo-personal")) {
