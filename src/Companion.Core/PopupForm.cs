@@ -13,6 +13,8 @@ namespace Companion;
 public sealed partial class PopupForm : Form
 {
     const int WM_SYSCOMMAND = 0x0112, SC_MINIMIZE = 0xF020, SC_RESTORE = 0xF120;
+    const int WM_MOVING = 0x0216, WM_DPICHANGED = 0x02E0;
+    const int PopupWidth = 420, PopupHeight = 720;
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     readonly WebView2 view = new() { Dock = DockStyle.Fill, DefaultBackgroundColor = Color.FromArgb(0x1F, 0x1F, 0x1F) };
@@ -66,6 +68,11 @@ public sealed partial class PopupForm : Form
     // Keep open: a normal window that stays put when you click away and can be dragged by its header.
     bool keepOpen;
     Rectangle? keptBounds;
+    Point dragStartScreen;
+    Point dragOffset;
+    int dragStartDpi;
+    bool draggingPopup, crossedScreen;
+    Rectangle? applyingDragBounds;
 
     void SetKeepOpen(bool on)
     {
@@ -78,16 +85,62 @@ public sealed partial class PopupForm : Form
     void BeginDrag()
     {
         if (!IsOpen || (Docked && !keepOpen)) return;
-        var start = Location;
+        var start = Bounds;
+        var cursor = Cursor.Position;
+        dragStartScreen = Screen.FromHandle(Handle).Bounds.Location;
+        dragOffset = new Point(cursor.X - start.X, cursor.Y - start.Y);
+        dragStartDpi = DeviceDpi;
+        crossedScreen = false;
+        draggingPopup = !Docked;
         ReleaseCapture();
-        SendMessage(Handle, 0x00A1, 2, 0); // WM_NCLBUTTONDOWN on HTCAPTION: Windows moves the window until release
-        if (!keepOpen && !Docked && Location != start)
+        try
+        {
+            SendMessage(Handle, 0x00A1, 2, 0); // WM_NCLBUTTONDOWN on HTCAPTION: Windows moves the window until release
+        }
+        finally { draggingPopup = false; }
+        if (!keepOpen && !Docked && Bounds != start)
         {
             SetKeepOpen(true);
             Post(new { type = "keepOpenChanged", on = true });
         }
-        if (keepOpen) keptBounds = Bounds;
+        if (keepOpen)
+        {
+            keptBounds = Bounds;
+            if (!Docked && Bounds != start) screenPreference.Remember(Screen.FromHandle(Handle).Bounds.Location);
+        }
     }
+
+    bool MoveAcrossScreens(ref Message m)
+    {
+        var cursor = Cursor.Position;
+        var screen = Screen.FromPoint(cursor);
+        crossedScreen |= screen.Bounds.Location != dragStartScreen;
+        if (!crossedScreen) return false;
+        var workArea = screen.WorkingArea;
+        var monitor = MonitorFromPoint(cursor, 2); // MONITOR_DEFAULTTONEAREST
+        var result = GetDpiForMonitor(monitor, 0, out var dpi, out _); // MDT_EFFECTIVE_DPI
+        if (result != 0)
+        {
+            Trace.TraceWarning($"Couldn't get the destination monitor DPI (HRESULT 0x{result:X8}).");
+            return false;
+        }
+
+        var target = PopupDragPlacement.AtCursor(cursor, dragOffset, dragStartDpi, (int)dpi,
+            new Size(PopupWidth, PopupHeight), workArea);
+        // The native move loop may only move the window, so apply any size change explicitly.
+        if (Size != target.Size || Screen.FromHandle(Handle).Bounds != screen.Bounds)
+        {
+            applyingDragBounds = target;
+            try { Bounds = target; }
+            finally { applyingDragBounds = null; }
+        }
+        WriteRectangle(m.LParam, target);
+        m.Result = 1;
+        return true;
+    }
+
+    static void WriteRectangle(nint address, Rectangle bounds) =>
+        Marshal.StructureToPtr(new RECT { L = bounds.Left, T = bounds.Top, R = bounds.Right, B = bounds.Bottom }, address, false);
 
     // WS_MINIMIZEBOX | WS_SYSMENU let the taskbar button minimize and restore a borderless window.
     protected override CreateParams CreateParams
@@ -101,7 +154,7 @@ public sealed partial class PopupForm : Form
     {
         Opacity = 0;
         Location = new Point(-20000, -20000);
-        Size = new Size(420, 720);
+        Size = new Size(PopupWidth, PopupHeight);
         Show();
         await view.EnsureCoreWebView2Async(env);
         var cw = view.CoreWebView2;
@@ -147,7 +200,13 @@ public sealed partial class PopupForm : Form
         if (IsOpen) { HidePopup(); return; }
         // Clicking the tray icon deactivates (minimizes) us first; don't immediately re-show.
         if ((DateTime.UtcNow - lastHidden).TotalMilliseconds < 300) return;
-        ShowPopup(screenPreference.LauncherAnchor(Cursor.Position));
+        ShowPopupFromTray();
+    }
+
+    public void ShowPopupFromTray()
+    {
+        var cursor = Cursor.Position;
+        ShowPopup(TaskbarPlacement.TrayAnchor(cursor, TaskbarPlacement.BoundsFor(Screen.FromPoint(cursor).Bounds)));
     }
 
     Point? lastAnchor;
@@ -161,7 +220,7 @@ public sealed partial class PopupForm : Form
     public async Task ShowInitialPopupAsync(Point launchPoint)
     {
         var anchor = launchPoint;
-        if (Screen.FromPoint(launchPoint).WorkingArea.Contains(launchPoint) && taskbarButton != null)
+        if (TaskbarPlacement.BoundsFor(Screen.FromPoint(launchPoint).Bounds)?.Contains(launchPoint) != true && taskbarButton != null)
         {
             try { anchor = await taskbarButton.WaitAsync(TimeSpan.FromMilliseconds(250)) ?? launchPoint; }
             catch (TimeoutException) { }
@@ -172,7 +231,7 @@ public sealed partial class PopupForm : Form
     public void ShowPopupFromLauncher()
     {
         var cursor = Cursor.Position;
-        var onTaskbar = !Screen.FromPoint(cursor).WorkingArea.Contains(cursor);
+        var onTaskbar = TaskbarPlacement.BoundsFor(Screen.FromPoint(cursor).Bounds)?.Contains(cursor) == true;
         ShowPopup(screenPreference.LauncherAnchor(cursor, onTaskbar));
     }
 
@@ -189,9 +248,13 @@ public sealed partial class PopupForm : Form
             Post(new { type = "shown" });
             return;
         }
-        var screen = Screen.FromPoint(screenPreference.Select(anchor, Cursor.Position));
+        var keptScreen = keepOpen && keptBounds is { } kept
+            && Screen.FromRectangle(kept) is { } savedScreen && savedScreen.WorkingArea.IntersectsWith(kept)
+            ? savedScreen : null;
+        var screen = keptScreen ?? Screen.FromPoint(screenPreference.Select(anchor, Cursor.Position));
         screenPreference.Remember(screen.Bounds.Location);
         var wa = screen.WorkingArea;
+        var taskbar = TaskbarPlacement.BoundsFor(screen.Bounds);
 
         // Cloak while restoring so the window doesn't flash at its old spot or play the restore animation.
         Cloak(true);
@@ -203,22 +266,13 @@ public sealed partial class PopupForm : Form
 
         var scale = DeviceDpi / 96.0;
         var margin = (int)(12 * scale);
-        var w = (int)(420 * scale);
-        var h = Math.Min((int)(720 * scale), wa.Height - margin * 2);
-        var x = wa.Left > screen.Bounds.Left ? wa.Left + margin : wa.Right - w - margin;
-        var y = wa.Top > screen.Bounds.Top ? wa.Top + margin : wa.Bottom - h - margin;
-        if (anchor is { } a && screen.Bounds.Contains(a) && !wa.Contains(a)) lastAnchor = a;
-        // No taskbar click to go by (Start menu, hotkey, tray menu, first open after --background): use the button lookup.
+        if (anchor is { } a && taskbar?.Contains(a) == true) lastAnchor = a;
+        // No taskbar click to go by (Start menu, hotkey, first open after --background): use the button lookup.
         else if (anchor != null || lastAnchor == null)
             lastAnchor = taskbarButton is { IsCompletedSuccessfully: true, Result: { } button } ? button : null;
-        if (lastAnchor is { } p && screen.Bounds.Contains(p))
-        {
-            var horizontalTaskbar = wa.Width == screen.Bounds.Width;
-            if (horizontalTaskbar) x = Math.Clamp(p.X - w / 2, wa.Left + margin, wa.Right - w - margin);
-            else y = Math.Clamp(p.Y - h / 2, wa.Top + margin, wa.Bottom - h - margin);
-        }
-        var bounds = new Rectangle(x, y, w, h);
-        if (keepOpen && keptBounds is { } kept && Screen.AllScreens.Any(s => s.WorkingArea.IntersectsWith(kept))) bounds = kept;
+        var bounds = keptScreen != null && keptBounds is { } saved ? saved
+            : TaskbarPlacement.PopupBounds(screen.Bounds, wa, taskbar, lastAnchor,
+                new Size((int)(PopupWidth * scale), (int)(PopupHeight * scale)), margin);
 
         Bounds = bounds;
         if (Bounds != bounds) Bounds = bounds; // a kept spot on a monitor with another DPI gets rescaled once by WM_DPICHANGED
@@ -250,7 +304,7 @@ public sealed partial class PopupForm : Form
         base.OnResize(e);
         // Restored by something other than WM_SYSCOMMAND (e.g. Alt+Tab): put it in the right place.
         if (!restoring && !Docked && lastState == FormWindowState.Minimized && WindowState == FormWindowState.Normal)
-            BeginInvoke(() => ShowPopup());
+            BeginInvoke(ShowPopupFromLauncher);
         lastState = WindowState;
     }
 
@@ -291,6 +345,9 @@ public sealed partial class PopupForm : Form
             case "theme": SetTheme(Str(m, "theme")); break;
             case "keepOpen": SetKeepOpen(m.TryGetProperty("on", out var on) && on.ValueKind == JsonValueKind.True); break;
             case "drag": BeginDrag(); break;
+            case "checkUpdates":
+                if (!IsDisposed && IsHandleCreated) BeginInvoke(() => _ = Updater.CheckAsync(app, interactive: true));
+                break;
             default:
                 if (AppMessage != null) await AppMessage(type, m.Clone());
                 break;
@@ -326,6 +383,9 @@ public sealed partial class PopupForm : Form
     protected override void WndProc(ref Message m)
     {
         if (DockWndProc(ref m)) return;
+        if (m.Msg == WM_MOVING && draggingPopup && MoveAcrossScreens(ref m)) return;
+        // Let WinForms and WebView2 scale normally, but keep the bounds chosen for the current grab point.
+        if (m.Msg == WM_DPICHANGED && applyingDragBounds is { } dragBounds) WriteRectangle(m.LParam, dragBounds);
         if (m.Msg == 0x0312 && shortcuts.Id != 0 && m.WParam == shortcuts.Id) { if (IsOpen) HidePopup(); else ShowPopup(); return; } // WM_HOTKEY
         if (m.Msg == 0x0218 && m.WParam == 0x0012) Post(new { type = "resumed" }); // PBT_APMRESUMEAUTOMATIC
         if (m.Msg == WM_SYSCOMMAND)
@@ -354,6 +414,22 @@ public sealed partial class PopupForm : Form
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
     [DllImport("user32.dll")] static extern bool ReleaseCapture();
     [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr hWnd, int msg, int wParam, int lParam);
+    [DllImport("user32.dll")] static extern nint MonitorFromPoint(Point point, uint flags);
+    [DllImport("shcore.dll")] static extern int GetDpiForMonitor(nint monitor, int type, out uint dpiX, out uint dpiY);
+}
+
+internal static class PopupDragPlacement
+{
+    internal static Rectangle AtCursor(Point cursor, Point offset, int sourceDpi, int targetDpi, Size logicalSize, Rectangle workArea)
+    {
+        var width = Math.Min(Scale(logicalSize.Width, 96), workArea.Width);
+        var height = Math.Min(Scale(logicalSize.Height, 96), workArea.Height);
+        var x = Math.Clamp(cursor.X - Scale(offset.X, sourceDpi), workArea.Left, workArea.Right - width);
+        var y = Math.Clamp(cursor.Y - Scale(offset.Y, sourceDpi), workArea.Top, workArea.Bottom - height);
+        return new Rectangle(x, y, width, height);
+
+        int Scale(int value, int fromDpi) => (int)Math.Round(value * (double)targetDpi / fromDpi);
+    }
 }
 
 internal sealed class PopupScreenPreference

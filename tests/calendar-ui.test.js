@@ -228,12 +228,12 @@ test("sidebar button and menu follow the host dock state", () => {
 test("Teams is offered only when installed, and a saved Teams choice falls back to the web", () => {
   const app = calendar(new Map([["appointmentOpener", "teams"]]));
   app.get("more").click();
-  assert.ok(!app.get("menu").children.some((c) => c.textContent === "Open events in Teams"));
+  assert.ok(!app.get("menu").children.some((c) => c.textContent === "Open in Teams"));
   app.get("more").click();
   app.get("newEvent").click();
   assert.equal(app.messages.at(-1).opener, "web");
   app.read("state.teamsAvailable = true");
-  app.choose("more", "Open events in Teams");
+  app.choose("more", "Open in Teams");
   app.get("newEvent").click();
   assert.equal(app.messages.at(-1).opener, "teams");
 });
@@ -511,4 +511,11 @@ test("search failure offers an explicit retry without a request loop", async () 
   assert.equal(app.messages.length, before);
   findClass(app.get("scroller"), "status-action").click();
   assert.ok(app.messages.length > before);
+});
+
+test("Check for updates in the three-dot menu requests an update check and closes the menu", () => {
+  const app = calendar();
+  app.choose("more", "Check for updates…");
+  assert.equal(app.messages.at(-1).type, "checkUpdates");
+  assert.equal(app.get("menu").hidden, true);
 });
